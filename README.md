@@ -3,9 +3,12 @@
 
 # Video Anomaly Detection Code Usage
 
-This repository provides a multi-stage pipeline for generating, scoring, filtering, and evaluating normal/abnormal event descriptions for video anomaly detection.
+This repository provides a multi-stage pipeline for semantic event-space construction and posterior inference for video anomaly detection.
+
+SPARK first uses a Multimodal Large Language Model (MLLM) to generate and iteratively refine normal/abnormal event descriptions from weakly labeled training videos. After semantic planning, semantically redundant event descriptions are grouped into polarity-preserving event clusters. During inference, a frozen Vision-Language Model (VLM) matches each video segment against all retained textual prototypes, aggregates the evidence within each event cluster, and estimates the posterior mass assigned to abnormal event hypotheses.
 
 The current workflow contains several manual steps, including manually updating event files, copying generated event lists, and updating keyword prompts between epochs.
+
 
 ## 1. Environment Setup
 
