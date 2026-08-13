@@ -345,97 +345,309 @@ After running this script, copy the generated keywords into `VERA_optimizer_inst
 
 ---
 
-## 9. Testing: `Traffic-VAD/test.py`
+
+## 9. Event-Space Consolidation: `event_clustering.py`
 
 ### Purpose
 
-`Traffic-VAD/test.py` evaluates the selected event set on the test set and reports AUC.
+MLLM-generated event prototypes may contain multiple textual descriptions of the same underlying semantic event.
 
-### Main Variables
+For example:
 
-```python
-# Dataset name
-dataset = "TAD"
-
-# Feature folder
-feature_dir = "video_feature"
-
-# Test video frame path and annotation files
-root_path = f"/root/autodl-tmp/{dataset}/frames_test"
-annotationfile_path = f"/root/autodl-tmp/{dataset}/test.txt"
-ann_root = f'/root/autodl-tmp/{dataset}/test.json'
-
-# Event set to be tested
-normal_traffic_conditions = ...
-abnormal_traffic_conditions = ...
+```text
+a car suddenly swerves
+a vehicle sharply deviates from its lane
+the car makes an abrupt lateral maneuver
 ```
 
-The variables `normal_traffic_conditions` and `abnormal_traffic_conditions` should be filled with the selected event set from `sort_and_filter.py`.
+These descriptions may correspond to the same latent event hypothesis.
 
-### Run
+If they are treated as independent hypotheses during posterior inference, semantically duplicated descriptions may receive duplicated posterior support and may occupy multiple positions in the limited Top-M hypothesis set.
+
+SPARK therefore performs **polarity-preserving semantic clustering** after the final semantic planning epoch.
+
+### Key Design
+
+Normal and abnormal events are clustered separately:
+
+```text
+normal prototypes   -> normal event clusters
+abnormal prototypes -> abnormal event clusters
+```
+
+This preserves the normal/abnormal provenance of each event hypothesis.
+
+The current implementation uses cosine similarity in the frozen VLM text embedding space and complete-link threshold clustering.
+
+Importantly, **clustering does not discard textual prototypes**.
+
+Each cluster retains all of its member descriptions:
+
+```text
+Semantic Event Cluster
+    |- textual prototype 1
+    |- textual prototype 2
+    |- textual prototype 3
+    ...
+```
+
+The cluster medoid is stored only for visualization or logging. It is **not** used as the sole inference prototype.
+
+### Example
+
+```python
+from event_clustering import build_event_cluster_index
+
+cluster_index = build_event_cluster_index(
+    normal_events=normal_traffic_conditions,
+    abnormal_events=abnormal_traffic_conditions,
+    normal_embeddings=normal_text_features,
+    abnormal_embeddings=abnormal_text_features,
+    similarity_threshold=0.90,
+)
+
+print(cluster_index.summary())
+
+cluster_index.save_json("event_clusters.json")
+```
+
+Example statistics:
+
+```text
+num_prototypes
+num_clusters
+compression_ratio
+mean_cluster_size
+max_cluster_size
+singleton_fraction
+```
+
+The default threshold `0.90` is provided as an initial setting. The threshold should be fixed before final test-set evaluation.
+
+---
+
+## 10. Cluster-Aware Semantic Inference: `cluster_inference.py`
+
+### Purpose
+
+After clustering, SPARK performs posterior inference over **semantic event clusters rather than individual textual descriptions**.
+
+However, all textual prototypes inside each cluster are retained for segment-event matching.
+
+For a video segment \(s_i\), the procedure is:
+
+```text
+segment
+    -> compatibility with all textual prototypes
+    -> maximum compatibility within each semantic cluster
+    -> Top-M semantic event clusters
+    -> cluster-level restricted posterior
+    -> posterior mass assigned to abnormal clusters
+```
+
+### Step 1: Prototype-Level Compatibility
+
+Let
+
+```text
+prototype_scores[..., p]
+```
+
+denote the raw segment-prototype compatibility scores.
+
+These scores must be **pre-softmax compatibility scores**.
+
+### Step 2: Intra-Cluster Evidence Aggregation
+
+For each semantic event cluster, SPARK selects the textual realization that best matches the current video segment:
+
+```python
+cluster_score = max(
+    prototype_scores[e]
+    for e in cluster_members
+)
+```
+
+Thus, different video segments may select different textual descriptions from the same semantic event cluster.
+
+This preserves the complementary visual-language alignment provided by multiple textual realizations while preventing them from being counted as multiple independent semantic hypotheses.
+
+### Step 3: Top-M Cluster Selection
+
+The Top-M most relevant semantic event clusters are selected according to their cluster-level scores.
+
+### Step 4: Cluster-Level Posterior
+
+Posterior normalization is applied **after** intra-cluster aggregation:
+
+```text
+prototype compatibility
+    -> intra-cluster max
+    -> Top-M clusters
+    -> softmax
+    -> abnormal posterior mass
+```
+
+Do **not** apply softmax over all prototypes before cluster aggregation.
+
+Otherwise, duplicated textual prototypes would already affect the normalization denominator.
+
+### Example
+
+```python
+from cluster_inference import ClusterPosteriorInferencer
+
+inferencer = ClusterPosteriorInferencer(
+    cluster_index=cluster_index,
+    top_m=20,
+    temperature=1.0,
+)
+
+# prototype_scores contains raw segment-prototype compatibility.
+result = inferencer(prototype_scores)
+
+anomaly_scores = result.anomaly_score
+```
+
+For qualitative analysis, the most relevant event evidence can also be retrieved:
+
+```python
+evidence = inferencer.explain_one(result, row=0)
+
+for item in evidence:
+    print(item)
+```
+
+Each selected semantic cluster reports:
+
+```text
+cluster id
+normal / abnormal polarity
+cluster score
+posterior probability
+best-matching textual prototype
+all textual prototypes belonging to the cluster
+```
+
+---
+
+## 11. Testing
+
+### Prototype-Level Baseline
+
+The original prototype-level inference can be evaluated using:
 
 ```bash
 cd Traffic-VAD
 python test.py
 ```
 
-The script will output the AUC on the test set.
+where:
+
+```python
+normal_traffic_conditions = ...
+abnormal_traffic_conditions = ...
+```
+
+contain the final event prototypes.
+
+This setting treats individual textual event descriptions as independent hypotheses and can be retained as an ablation baseline.
+
+### Cluster-Aware Inference
+
+For the complete cluster-aware SPARK inference, the test pipeline should:
+
+1. load the final event prototypes;
+2. load `event_clusters.json`;
+3. compute raw segment-prototype compatibility;
+4. apply `ClusterPosteriorInferencer`;
+5. use the resulting segment-level anomaly scores for temporal smoothing and frame-level evaluation.
+
+The subsequent temporal smoothing, frame-level score propagation, and AUC computation remain unchanged.
 
 ---
 
-## 10. Recommended Usage Workflow
+## 12. Recommended Usage Workflow
 
-A typical epoch-level workflow is:
+A typical semantic planning epoch is:
 
 ```bash
 python training.py
 ```
 
-Then manually copy the generated normal and abnormal events into `train_after.py`:
+Copy the generated event descriptions into `train_after.py` and run:
 
 ```bash
 python train_after.py
 ```
 
-Then copy the printed event-score dictionaries into `sort_and_filter.py`:
+Copy the event-score dictionaries into `sort_and_filter.py`:
 
 ```bash
 python sort_and_filter.py
 ```
 
-Then manually select the top-10 normal and abnormal events, update `update_instruction.py`, and run:
+For intermediate epochs, select high-quality events and run:
 
 ```bash
 python update_instruction.py
 ```
 
-Finally, copy the generated keywords into `VERA_optimizer_instruct_2.txt` and start the next epoch.
+Copy the generated keywords into:
 
-After obtaining the final event set, evaluate it on the test set:
-
-```bash
-cd Traffic-VAD
-python test.py
+```text
+VERA_optimizer_instruct_2.txt
 ```
+
+and start the next semantic planning epoch.
+
+After completing the final planning epoch:
+
+```text
+final filtered normal/abnormal events
+        ↓
+text embedding extraction
+        ↓
+event_clustering.py
+        ↓
+event_clusters.json
+        ↓
+cluster-aware test inference
+        ↓
+AUC / AP
+```
+
+The semantic planning procedure therefore remains unchanged, while event clustering is introduced only as a final event-space consolidation step before inference.
 
 ---
 
-## 11. Notes
+## 13. Notes
 
-- The current implementation contains several manual steps.
-- The output event file name in `training.py` should be manually updated for each epoch, such as `ep1`, `ep2`, and `ep3`.
-- The generated event sets should be manually copied into `train_after.py`.
-- The printed scoring dictionaries from `train_after.py` should be manually copied into `sort_and_filter.py`.
-- The selected high-quality events should be manually copied into `update_instruction.py`.
-- The generated keywords from `update_instruction.py` should be manually copied into `VERA_optimizer_instruct_2.txt` for the next epoch.
+- The current implementation still contains several manual copy-and-paste operations.
+- The output event file name in `training.py` should currently be manually updated for each epoch.
+- Generated event descriptions should currently be manually copied into `train_after.py`.
+- Event-score dictionaries should currently be manually copied into `sort_and_filter.py`.
+- Selected high-quality events should currently be manually copied into `update_instruction.py`.
+- Generated keywords should currently be manually copied into `VERA_optimizer_instruct_2.txt`.
+- Event clustering should be performed only after obtaining the final event space.
+- Normal and abnormal prototypes are always clustered separately.
+- Clustering groups semantically equivalent descriptions but does not remove their textual representations.
+- Posterior normalization should be performed at the cluster level, after intra-cluster prototype aggregation.
+- The clustering similarity threshold should be fixed before final test-set evaluation.
 - Before running the code, replace `/root/autodl-tmp/VAD` with your own local path.
 
+---
 
-## TODO List
+## 14. TODO List
 
 - [ ] Replace hard-coded paths with configurable arguments or a unified configuration file.
 - [ ] Add command-line arguments for dataset name, model path, feature directory, annotation files, and output paths.
-- [ ] Automate epoch-level file naming and output management, such as `ep1`, `ep2`, and `ep3`.
-- [ ] Reduce manual copy-and-paste operations by automatically passing generated events, scoring results, selected events, and updated keywords between scripts.
-- [ ] Save intermediate outputs, including generated events, event scores, filtered event sets, and keywords, in structured files such as `.json`.
-- [ ] Integrate `training.py`, `train_after.py`, `sort_and_filter.py`, and `update_instruction.py` into a unified epoch-level pipeline.
+- [ ] Automate epoch-level file naming and output management.
+- [ ] Reduce manual copy-and-paste operations between semantic planning stages.
+- [ ] Save generated events, event scores, filtered events, keywords, and cluster metadata in structured `.json` files.
+- [ ] Integrate `training.py`, `train_after.py`, `sort_and_filter.py`, and `update_instruction.py` into a unified semantic-planning pipeline.
+- [ ] Integrate event clustering directly into the final event-space construction pipeline.
+- [ ] Integrate `ClusterPosteriorInferencer` into `Traffic-VAD/test.py`.
+- [ ] Add configurable clustering threshold, Top-M, and posterior temperature arguments.
+- [ ] Report event-space statistics such as the number of prototypes, number of semantic clusters, and cluster-size distribution.
+- [ ] Provide prototype-level and cluster-level inference modes for ablation studies.
