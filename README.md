@@ -79,9 +79,10 @@ Traffic-VAD/test.py + cluster_inference.py
 
 ## 4. Event Generation: `training.py`
 
+
 ### Purpose
 
-`training.py` generates normal and abnormal event sets based on a prompt that contains keywords.
+`training.py` generates normal and abnormal event descriptions based on the input video segments and the semantic keywords accumulated from previous planning epochs.
 
 ### Main Variables
 
