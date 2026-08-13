@@ -41,25 +41,40 @@ The generated JSON files are used by the training and testing scripts.
 
 ## 3. Overall Pipeline
 
-The overall pipeline is:
+SPARK consists of two main stages:
+
+1. **Offline Semantic Planning**
+2. **Cluster-aware Semantic Inference**
+
+The overall workflow is:
 
 ```text
 training.py
     -> generate normal/abnormal event descriptions
 
 train_after.py
-    -> score the generated events
+    -> evaluate generated event descriptions
 
 sort_and_filter.py
-    -> filter and select events for the current epoch
+    -> filter and retain reliable events
 
 update_instruction.py
-    -> generate and merge keywords for the next epoch
+    -> extract and merge semantic keywords
+    -> update the prompt for the next planning epoch
 
-Traffic-VAD/test.py
-    -> evaluate the selected event set on the test set and report AUC
+    [repeat semantic planning for multiple epochs]
+
+Final event prototypes
+    -> event_clustering.py
+    -> polarity-preserving semantic event clustering
+
+Traffic-VAD/test.py + cluster_inference.py
+    -> segment-prototype matching
+    -> intra-cluster evidence aggregation
+    -> Top-M event-cluster selection
+    -> cluster-level posterior inference
+    -> anomaly score and AUC
 ```
-
 ---
 
 ## 4. Event Generation: `training.py`
