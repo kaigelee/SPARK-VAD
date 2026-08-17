@@ -650,4 +650,4 @@ The semantic planning procedure therefore remains unchanged, while event cluster
 - [ ] Integrate `ClusterPosteriorInferencer` into `Traffic-VAD/test.py`.
 - [ ] Add configurable clustering threshold, Top-M, and posterior temperature arguments.
 - [ ] Report event-space statistics such as the number of prototypes, number of semantic clusters, and cluster-size distribution.
-- [ ] Provide prototype-level and cluster-level inference modes for ablation studies..
+- [ ] Provide prototype-level and cluster-level inference modes for ablation studies.
