@@ -1,173 +1,182 @@
+"""SPARK 帧级 ROC-AUC。用法：python compute_auc_modes_final.py --mode original|A|B
+
+依赖：numpy、scikit-learn。默认运行 original。
+标注 temporal_label 支持 [10, 20, 30, 40] 或 [[10, 20], [30, 40]]，
+均采用左闭右开区间，起点 -1 的占位区间会跳过。
+
+默认目录（可由命令行覆盖）：
+  original: Data/vision_features/   和 Data/segment_level_score/
+  A、B:     Data/A/vision_features/ 和 Data/A/segment_level_score/（B 同理）
+
+A/B 需要上游按同一组窗口导出特征和分数。可直接导入 iter_windows：
+    from compute_auc_modes_final import iter_windows
+    for start, end in iter_windows(num_frames, "A"):
+        clip = frames[start:end]    # 在上游对这个窗口重新提取特征、评分
+
+每个视频保存一个 [窗口数, 特征维度] 的 .npy，行按窗口起点升序排列。
+对应 JSON 用零起始帧号作键，end 不含在区间内。例：视频共 48 帧，模式 A
+    {"0": {"end": 32, "score": 0.2}, "16": {"end": 48, "score": 0.9}}
+"""
+import argparse
 import json
-import pathlib
-from sklearn.metrics import auc, precision_recall_curve, roc_curve
-import pdb
-import math
+from pathlib import Path
+
 import numpy as np
-from scipy.stats import iqr
+from sklearn.metrics import auc, roc_curve
 
 
-
-# ann_root = '../shared-nvme/TAD/test.json'
-
-ann_root = '../shared-nvme/shared-nvme/test.json'
-
-# This is the folder for loading the saved vision features
-vision_folder = '../shared-nvme/TAD/TAD_test_vision_feature/'
-# This is the folder for saving the segment-level scores
-score_folder = './TAD_after_InterVL2-8B_test/'
+# (窗口长度, 步长, 片段中心高斯带宽)，单位均为帧。A/B 是实验配置。
+PRESETS = {"A": (32, 16, 8.0), "B": (16, 8, 4.0)}
 
 
-def gaussian_kernel_original(x, mu, sigma):
-    return np.exp(-0.5 * ((x - mu) / sigma) ** 2) 
-
-def gaussian_smoothing(data, sigma):
-    n = len(data)
-    smoothed_data = np.zeros(n)
-    x = np.arange(n)
-
-    centroid_index = int(n/2)
-
-    kernel_values = gaussian_kernel_original(x, centroid_index, sigma)
-    smoothed_data =  kernel_values * data  
-
-    return smoothed_data
+def iter_windows(num_frames, mode):
+    """供上游提取特征使用。末窗截断，覆盖最后一帧后停止。"""
+    length, stride, _ = PRESETS[mode.upper()]
+    for start in range(0, num_frames, stride):
+        end = min(start + length, num_frames)
+        yield start, end
+        if end == num_frames:
+            break
 
 
-def gaussian_kernel(size, sigma):
-    kernel = np.exp(-np.linspace(-size//2, size//2, size)**2 / (2*sigma**2))
-    return kernel / kernel.sum() 
+def refine_scores(features, scores, original):
+    """保留全视频相似度检索、15 段高斯平滑及一位小数取整。"""
+    if features.ndim != 2 or len(features) != len(scores) or not len(scores):
+        raise ValueError(f"特征形状 {features.shape} 与分数数量 {len(scores)} 不匹配")
+    norms = np.linalg.norm(features, axis=1, keepdims=True)
+    if not np.isfinite(norms).all() or (norms == 0).any() or not np.isfinite(scores).all():
+        raise ValueError("存在零向量、NaN 或无穷大，请检查输入")
+    v = features / norms
+    similarity = v @ v.T
+    k = int(0.15 * len(scores))
+    # 当 k=0 时，-0: 会选取全部窗口。
+    indices = np.argsort(similarity, axis=1)[:, -k:]
+    refined = []
+    for row, ids in zip(similarity, indices):
+        logits = row[ids] * 10
+        weights = np.exp(logits - np.max(logits))
+        refined.append(np.dot(weights / weights.sum(), scores[ids]))
 
-def gaussian_smooth_1d(data, size=5, sigma=1.0):
-    kernel = gaussian_kernel(size, sigma)
-    smoothed_data = np.convolve(data, kernel, mode='same')
-    return smoothed_data
-
-def softmax(row_vector):
-    row_vector = row_vector
-    exp_row = np.exp(row_vector - np.max(row_vector))
-    
-    return exp_row / np.sum(exp_row)
-
-
-
-result = {}
-import glob
-import os
-folder_path = './scores_77/tests/'
-json_files = glob.glob(os.path.join(folder_path, '**', '*.json'), recursive=True)
-
-for file in json_files:
-    file_name = os.path.basename(file)
-    with open(file,'r') as f:
-        print(file_name[:-5], '=====')
-        result[file_name[:-5]] = json.load(f)
-
-auc_results = []
-all_predict_score = []
-all_gt = []
+    size, sigma = 15, 10.0
+    # Python 整除行为：-15//2 为 -8，右端为 7。
+    x = np.linspace(-size // 2, size // 2, size)
+    kernel = np.exp(-x**2 / (2 * sigma**2))
+    kernel /= kernel.sum()
+    if original:
+        smoothed = np.convolve(refined, kernel, mode="same")[:len(scores)]
+    else:
+        # 当视频少于 15 段时也使输出与输入逐段对齐。
+        offset = size // 2
+        smoothed = np.convolve(refined, kernel, mode="full")[offset:offset + len(scores)]
+    return np.array([round(value, 1) for value in smoothed])
 
 
-data_path = pathlib.Path(ann_root)
-with data_path.open(encoding='utf-8') as f:
-    annotation = json.load(f)
-
-# annotation = [obj for obj in annotation if 'Abuse' in obj['video']]
-
-for v_i in range(len(annotation)):
-    sample =  annotation[v_i]
-    key = sample['video'].split('/')[-1]
-    print(key)
-
-     
-    score_path = score_folder +key+'.json'
-    with open(score_path,'r') as f: score = json.load(f)
-    result[key] = score
-
-    
-    v_array = np.load(vision_folder+key+'.npy')
-    
-    v_norms = np.linalg.norm(v_array, axis=1, keepdims=True)
-    normalized_v = v_array / v_norms
-    
-    v_array = np.dot(normalized_v, normalized_v.T)
-
-    num_segment = v_array.shape[0]
-    top_n =  int(0.15*num_segment)
-
-    v_indices = np.argsort(v_array, axis=1)[:, -top_n:]
-    v_top_values = np.take_along_axis(v_array, v_indices, axis=1)
-
-    pred_score = []
-    sampling_rate = 16
-    start_index = [key for key in result[key].keys()]
-
-    all_score = []
-    for i, start in enumerate(start_index):
-        all_score.append(result[key][start]['score'] )
-
-    if max(all_score) == 1.0:
-        all_score = np.asarray(all_score)
-        one_indices = np.where(all_score != 0)[0]
-        
-        all_score = all_score.tolist()
+def overlap_decode(windows, scores, n, sigma_p):
+    """式 (29)–(31)：在覆盖同一帧的所有窗口之间归一化。"""
+    numerator = np.zeros(n)
+    denominator = np.zeros(n)
+    for (start, end), score in zip(windows, scores):
+        center = (start + end - 1) / 2.0
+        t = np.arange(start, end)
+        weight = np.exp(-0.5 * ((t - center) / sigma_p)**2)
+        numerator[start:end] += weight * score
+        denominator[start:end] += weight
+    if np.any(denominator <= 0):
+        raise ValueError("存在未覆盖的帧或权重下溢，请检查窗口和 sigma_p")
+    return numerator / denominator
 
 
-    
-    score_all = []
-    for i, start in enumerate(start_index):
+def predict(features, records, n, mode="original", sigma_p=None, video_weight=None):
+    if not records or n < 1:
+        raise ValueError("视频长度或分数记录为空")
+    original = mode == "original"
+    keys = list(records)  # 严格保留 JSON 插入顺序
+    if not original:
+        length, stride, default_sigma = PRESETS[mode]
+        sigma_p = default_sigma if sigma_p is None else sigma_p
+        if not (np.isfinite(sigma_p) and sigma_p > 0):
+            raise ValueError("sigma_p 必须为有限正数")
+        keys.sort(key=int)
+        windows = [(int(s), int(records[s]["end"])) for s in keys]
+        expected = list(iter_windows(n, mode))
+        # 同时接受按 range(0, n, stride) 枚举的全部尾窗。
+        full = [(s, min(s + length, n)) for s in range(0, n, stride)]
+        if windows != expected and windows != full:
+            raise ValueError(
+                f"模式 {mode} 要求长度 {length}、步长 {stride} 的 [start, end) 窗口。"
+                f"实际前两个区间 {windows[:2]}，参考区间 {expected[:2]}。"
+                "请用对应窗口重新导出特征与分数。"
+            )
 
-        neighbor_score = []
-        for neighbor in v_indices[i].tolist():
-            neighbor_score+=[all_score[neighbor]]
-        neighbor_score = np.array(neighbor_score) 
-        v_softmax_values = softmax(v_top_values[i]*10) 
+    scores = np.asarray([records[s]["score"] for s in keys], dtype=float)
+    if scores.ndim != 1:
+        raise ValueError("每个窗口必须对应一个标量 score")
+    values = refine_scores(features, scores, original)
+    if original:
+        counts = np.full(len(keys), 16, dtype=int)
+        counts[-1] = int(records[keys[-1]]["end"]) - int(keys[-1])
+        if counts[-1] < 0 or counts.sum() != n:
+            raise ValueError(f"原版展开长度 {counts.sum()} 与标注长度 {n} 不一致")
+        pred = np.repeat(values, counts)
+    else:
+        pred = overlap_decode(windows, values, n, sigma_p)
 
-        v_segment_score =  np.dot(v_softmax_values, neighbor_score)
-    
-        score_all.append(v_segment_score)
+    # 视频级位置权重独立于式 (30) 的片段中心权重，默认仅原版开启。
+    if video_weight is None:
+        video_weight = original
+    if video_weight and n > 1:
+        center = n // 2
+        pred *= np.exp(-0.5 * ((np.arange(n) - center) / center)**2)
+    return pred
 
-    smoothed_data = score_all
-    smoothed_data = gaussian_smooth_1d(np.array(smoothed_data), 15, 10)
 
-
-
-    for i, start in enumerate(start_index):
-
-        
-        v_segment_score =   smoothed_data[i]
-
-        segment_score = round(v_segment_score, 1)
-        score_all.append(segment_score)
-        if i != len(start_index)-1 :
-            num_ele = sampling_rate
-            seg_list = [segment_score]*num_ele
-            pred_score.extend(seg_list)
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--mode", choices=["original", "A", "B"], default="original")
+    parser.add_argument("--ann", type=Path, default=Path("Data/UCF_Eval.json"))
+    parser.add_argument("--vision-folder", type=Path)
+    parser.add_argument("--score-folder", type=Path)
+    parser.add_argument("--sigma-p", type=float, help="只用于 A/B，默认分别为 8/4 帧")
+    parser.add_argument("--video-weight", choices=["on", "off"],
+                        help="全视频中心加权，默认 original 开，A/B 关")
+    args = parser.parse_args()
+    if args.mode == "original" and args.sigma_p is not None:
+        parser.error("--sigma-p 仅适用于 A/B")
+    root = Path("Data") if args.mode == "original" else Path("Data") / args.mode
+    vision = args.vision_folder or root / "vision_features"
+    folder = args.score_folder or root / "segment_level_score"
+    video_weight = args.mode == "original" if args.video_weight is None else args.video_weight == "on"
+    for path in (vision, folder):
+        if not path.is_dir():
+            parser.error(f"缺少 {path}，请准备对应模式的输入，或指定 --vision-folder 和 --score-folder")
+    all_pred, all_gt = [], []
+    for sample in json.loads(args.ann.read_text(encoding="utf-8")):
+        key = sample["video"].split("/")[-1].split(".")[0]
+        n = int(sample["length"])
+        try:
+            records = json.loads((folder / (key + ".json")).read_text(encoding="utf-8"))
+            features = np.load(vision / (key + ".npy"), allow_pickle=False)
+            pred = predict(features, records, n, args.mode, args.sigma_p, video_weight)
+        except (ValueError, KeyError, TypeError) as exc:
+            raise ValueError(f"{key}: {exc}") from exc
+        gt = np.zeros(n, dtype=np.uint8)
+        labels = sample["temporal_label"]
+        if labels and isinstance(labels[0], list):
+            intervals = labels
         else:
-            num_ele = int(result[key][start]['end']-int(start))
-            seg_list = [segment_score]*num_ele
-            pred_score.extend(seg_list)
+            if len(labels) % 2:
+                raise ValueError(f"{key}: temporal_label 必须含成对的起止帧")
+            intervals = zip(labels[::2], labels[1::2])
+        for start, end in intervals:
+            if start != -1:
+                gt[start:min(end, n)] = 1
+        all_pred.append(pred)
+        all_gt.append(gt)
+    if not all_gt or np.unique(np.concatenate(all_gt)).size < 2:
+        parser.error("ROC-AUC 至少需要一个正常帧和一个异常帧")
+    fpr, tpr, _ = roc_curve(np.concatenate(all_gt), np.concatenate(all_pred))
+    print(f"mode={args.mode}, video_weight={video_weight}, ROC-AUC={auc(fpr, tpr):.8f}")
 
 
-    sigma = int(len(pred_score)/2)   
-    pred_score = gaussian_smoothing(np.array(pred_score), sigma)
-
-    gt = [0.0]*annotation[v_i]['length']
-    for anno_i in range(0, len(annotation[v_i]['temporal_label']),2):
-        if annotation[v_i]['temporal_label'][anno_i] != -1:
-            anno_s = annotation[v_i]['temporal_label'][anno_i]
-            if annotation[v_i]['temporal_label'][anno_i+1] > annotation[v_i]['length']:
-                anno_e = annotation[v_i]['length']
-            else:
-                anno_e = annotation[v_i]['temporal_label'][anno_i+1]
-
-            gt[anno_s:anno_e] = [1.0]*(anno_e-anno_s)
-
-
-    all_predict_score.extend(pred_score)
-    all_gt.extend(gt)
-fpr, tpr, threshold = roc_curve(all_gt, all_predict_score)
-roc_auc = auc(fpr, tpr)
-   
-
-print(roc_auc)
+if __name__ == "__main__":
+    main()
